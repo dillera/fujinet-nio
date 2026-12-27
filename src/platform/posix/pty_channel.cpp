@@ -73,8 +73,20 @@ public:
         const std::uint8_t* ptr = buffer;
         std::size_t remaining = len;
 
+        // The master is non-blocking, and the slave's input queue is small
+        // (about 1 KB on macOS): a large frame fills it before the peer has
+        // read anything. Wait for room instead of dropping the rest.
         while (remaining > 0) {
             const ssize_t n = ::write(_masterFd, ptr, remaining);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                pollfd pfd{};
+                pfd.fd = _masterFd;
+                pfd.events = POLLOUT;
+                if (::poll(&pfd, 1, 2000) <= 0) {
+                    break;  // the peer stopped reading: give up on this frame
+                }
+                continue;
+            }
             if (n <= 0) {
                 break;
             }
