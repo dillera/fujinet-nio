@@ -4,11 +4,13 @@
 #include "fujinet/io/core/channel.h"
 #include "fujinet/platform/posix/pty_channel.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <memory>
 #include <poll.h>
 #include <string>
 #include <termios.h>
@@ -67,6 +69,46 @@ TEST_CASE("PtyChannel write delivers a frame larger than the PTY queue to a slow
     CHECK(got == frame);
 
     ::close(slave);
+    channel.reset();
+    ::rmdir(dir);
+}
+
+// A client that exits leaves the master reporting POLLHUP while write() still
+// says EAGAIN once the queue is full. write() must drop the frame and return.
+TEST_CASE("PtyChannel write returns when the peer has closed the PTY")
+{
+    char dir[] = "/tmp/fn-pty-test-XXXXXX";
+    REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string link = std::string(dir) + "/pty";
+
+    fujinet::config::FujiConfig config;
+    config.channel.ptyPath = link;
+    std::shared_ptr<fujinet::io::Channel> channel =
+        fujinet::platform::posix::create_pty_channel(config);
+    REQUIRE(channel != nullptr);
+
+    const int slave = ::open(link.c_str(), O_RDWR | O_NOCTTY);
+    REQUIRE(slave >= 0);
+    termios tio{};
+    REQUIRE(::tcgetattr(slave, &tio) == 0);
+    ::cfmakeraw(&tio);
+    REQUIRE(::tcsetattr(slave, TCSANOW, &tio) == 0);
+    ::close(slave);
+
+    // Detached, and sharing the channel: a write that never returns fails the
+    // test instead of hanging the run.
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread([channel, done] {
+        const std::vector<std::uint8_t> frame(256 * 1024, 0x55);
+        channel->write(frame.data(), frame.size());
+        done->store(true);
+    }).detach();
+
+    for (int i = 0; i < 500 && !done->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(done->load());
+
     channel.reset();
     ::rmdir(dir);
 }

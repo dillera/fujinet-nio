@@ -75,23 +75,39 @@ public:
 
         // The master is non-blocking, and the slave's input queue is small
         // (about 1 KB on macOS): a large frame fills it before the peer has
-        // read anything. Wait for room instead of dropping the rest.
+        // read anything. Wait for room instead of dropping the rest, and give
+        // up on the frame once nothing has been accepted for kStallLimit.
+        constexpr std::chrono::milliseconds kStallLimit{2000};
+        auto deadline = std::chrono::steady_clock::now() + kStallLimit;
+
         while (remaining > 0) {
             const ssize_t n = ::write(_masterFd, ptr, remaining);
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                pollfd pfd{};
-                pfd.fd = _masterFd;
-                pfd.events = POLLOUT;
-                if (::poll(&pfd, 1, 2000) <= 0) {
-                    break;  // the peer stopped reading: give up on this frame
-                }
+            if (n > 0) {
+                remaining -= static_cast<std::size_t>(n);
+                ptr += n;
+                deadline = std::chrono::steady_clock::now() + kStallLimit;
                 continue;
             }
-            if (n <= 0) {
+            if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 break;
             }
-            remaining -= static_cast<std::size_t>(n);
-            ptr += n;
+
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) {
+                break;
+            }
+            pollfd pfd{};
+            pfd.fd = _masterFd;
+            pfd.events = POLLOUT;
+            const int ret = ::poll(&pfd, 1, static_cast<int>(left.count()));
+            if (ret < 0 && errno == EINTR) {
+                continue;
+            }
+            // POLLHUP: the peer closed the slave, so no room will ever appear.
+            if (ret <= 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                break;
+            }
         }
     }
 
